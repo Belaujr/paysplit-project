@@ -1,0 +1,351 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum KycStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  PENDING_REVIEW
+  ACTION_REQUIRED
+  APPROVED
+  REJECTED
+  REVERIFICATION_REQUIRED
+}
+enum AccountType {
+  SALARY
+  WALLET
+  EXTERNAL
+}
+enum AllocationMethod {
+  FIXED
+  PERCENTAGE
+}
+enum RuleStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+}
+enum SalaryPaymentStatus {
+  CONFIRMED
+}
+enum LedgerStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  REVERSED
+}
+enum ExecutionTrigger {
+  AUTO
+  MANUAL
+}
+enum ExecutionStatus {
+  SUCCESSFUL
+  PARTIALLY_COMPLETED
+  FAILED
+  PENDING
+  NO_ACTIVE_RULES
+}
+enum ItemStatus {
+  ALLOCATED
+  PENDING
+  SKIPPED_INSUFFICIENT_FUNDS
+  FAILED
+}
+enum DestinationType {
+  WALLET
+  BENEFICIARY
+}
+enum PayoutStatus {
+  QUEUED
+  SUBMITTING
+  SUBMITTED
+  UNCERTAIN
+  NEEDS_ATTENTION
+  SUCCESS
+  FAILED
+  REVERSED
+}
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+model User {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  passwordHash      String
+  firstName         String
+  lastName          String
+  emailVerified     Boolean   @default(false)
+  kycStatus         KycStatus @default(NOT_STARTED)
+  expectedSalaryDay Int?
+  isAdmin           Boolean   @default(false)
+  phone             String?
+  failedLoginCount  Int       @default(0)
+  lockedUntil       DateTime?
+  passwordChangedAt DateTime?
+  emailPrefs        Json?     // optional email notifications; see lib/notification-prefs.ts
+  country           String?
+  paystackCustomerCode String? @unique
+  createdAt         DateTime  @default(now())
+
+  accounts      Account[]
+  wallets       Wallet[]
+  beneficiaries Beneficiary[]
+  rules         SplitRule[]
+  salaryPayments SalaryPayment[]
+  executions    SplitExecution[]
+}
+
+model Account {
+  id      String      @id @default(cuid())
+  userId  String?
+  type    AccountType
+  code    String?     @unique // for system accounts, e.g. "EXTERNAL"
+  // Only for SALARY accounts: the dedicated virtual account details from Paystack
+  accountNumber String? @unique
+  bankName      String?
+  accountName   String?
+  user    User?       @relation(fields: [userId], references: [id])
+  entries LedgerEntry[]
+  wallet  Wallet?
+}
+
+model Wallet {
+  id           String  @id @default(cuid())
+  userId       String
+  accountId    String  @unique
+  name         String
+  category     String
+  targetAmount BigInt?
+  description  String?
+  archivedAt   DateTime? // soft delete: history is never removed (FR-09)
+  createdAt     DateTime  @default(now())
+  user         User    @relation(fields: [userId], references: [id])
+  account      Account @relation(fields: [accountId], references: [id])
+  rule         SplitRule?
+}
+
+model Beneficiary {
+  id            String  @id @default(cuid())
+  userId        String
+  name          String
+  category      String
+  bankName      String
+  bankCode      String
+  accountNumber String
+  accountName   String?
+  narration     String?
+  archivedAt    DateTime? // soft delete: history is never removed (FR-12)
+  createdAt     DateTime  @default(now())
+  recipientCode String?  // Paystack transfer recipient, created lazily on first payout
+  payouts       PayoutTransfer[]
+  user          User    @relation(fields: [userId], references: [id])
+  rule          SplitRule?
+}
+
+model SplitRule {
+  id            String           @id @default(cuid())
+  userId        String
+  name          String
+  method        AllocationMethod
+  value         BigInt
+  priority      Int
+  status        RuleStatus       @default(DRAFT)
+  createdAt     DateTime         @default(now())
+  walletId      String?          @unique
+  beneficiaryId String?          @unique
+  user          User             @relation(fields: [userId], references: [id])
+  wallet        Wallet?          @relation(fields: [walletId], references: [id])
+  beneficiary   Beneficiary?     @relation(fields: [beneficiaryId], references: [id])
+  items         ExecutionItem[]
+}
+
+model SalaryPayment {
+  id                String              @id @default(cuid())
+  userId            String
+  amount            BigInt
+  providerReference String              @unique
+  status            SalaryPaymentStatus @default(CONFIRMED)
+  createdAt         DateTime            @default(now())
+  user              User                @relation(fields: [userId], references: [id])
+  executions        SplitExecution[]
+}
+
+// NEW: groups the entries of one movement and gives it a unique reference (FR-27)
+model LedgerTransaction {
+  id          String        @id @default(cuid())
+  reference   String        @unique
+  type        String        // SALARY_RECEIPT, WALLET_ALLOCATION, BENEFICIARY_TRANSFER, ...
+  description String
+  status      LedgerStatus
+  createdAt   DateTime      @default(now())
+  entries     LedgerEntry[]
+  items       ExecutionItem[]
+}
+
+model LedgerEntry {
+  id            String            @id @default(cuid())
+  transactionId String
+  accountId     String
+  amount        BigInt            // + credit, - debit
+  status        LedgerStatus
+  createdAt     DateTime          @default(now())
+  transaction   LedgerTransaction @relation(fields: [transactionId], references: [id])
+  account       Account           @relation(fields: [accountId], references: [id])
+  @@index([accountId])
+  @@index([transactionId])
+}
+
+// NEW: one run of the split engine against one salary payment
+model SplitExecution {
+  id              String           @id @default(cuid())
+  userId          String
+  salaryPaymentId String
+  trigger         ExecutionTrigger
+  // AUTO executions get "auto:<salaryPaymentId>" so a duplicate auto-run is impossible.
+  // MANUAL executions leave this null (Postgres allows many NULLs in a unique column).
+  dedupeKey       String?          @unique
+  status          ExecutionStatus
+  salaryAmount    BigInt
+  totalAllocated  BigInt
+  remainder       BigInt
+  createdAt       DateTime         @default(now())
+  user            User             @relation(fields: [userId], references: [id])
+  salaryPayment   SalaryPayment    @relation(fields: [salaryPaymentId], references: [id])
+  items           ExecutionItem[]
+}
+
+// NEW: one row per rule per execution. Snapshots keep history if a rule/destination is later edited (FR-20).
+model ExecutionItem {
+  id              String            @id @default(cuid())
+  executionId     String
+  ruleId          String?
+  ruleName        String
+  destinationType DestinationType
+  destinationId   String
+  priority        Int
+  requested       BigInt
+  availableAtTurn BigInt
+  allocated       BigInt
+  status          ItemStatus
+  ledgerTxId      String?
+  execution       SplitExecution    @relation(fields: [executionId], references: [id])
+  rule            SplitRule?        @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+  ledgerTx        LedgerTransaction? @relation(fields: [ledgerTxId], references: [id])
+  payout          PayoutTransfer?
+  @@index([executionId])
+  @@index([ruleId])
+}
+
+// NEW: every webhook we receive. dedupeKey (e.g. "charge.success:<reference>") makes duplicates harmless.
+model WebhookEvent {
+  id        String        @id @default(cuid())
+  provider  String
+  type      String
+  dedupeKey String        @unique
+  payload   Json
+  status    WebhookStatus @default(RECEIVED)
+  note      String?
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+}
+
+// NEW: one row per admin test pay-in (FR-32)
+model AdminPayIn {
+  id         String   @id @default(cuid())
+  adminId    String
+  userId     String
+  amount     BigInt
+  reference  String   @unique
+  result     String   @default("SUBMITTED")
+  createdAt  DateTime @default(now())
+}
+
+// NEW: one row per Dojah widget launch. Its id is the reference_id we give Dojah, so the webhook can find the user.
+model KycSession {
+  id        String   @id // "kyc_<uuid>"
+  userId    String
+  createdAt DateTime @default(now())
+  @@index([userId])
+}
+
+// NEW: login sessions. We store only a HASH of the cookie token, so a database leak can't be used to log in.
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  @@index([userId])
+}
+
+// NEW: 6-digit email verification codes (stored hashed, expire, limited attempts)
+model EmailVerification {
+  id        String    @id @default(cuid())
+  userId    String
+  codeHash  String
+  expiresAt DateTime
+  attempts  Int       @default(0)
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  @@index([userId])
+}
+
+// NEW: one external transfer per beneficiary allocation. The unique reference is the idempotency key sent to Paystack (FR-28).
+model PayoutTransfer {
+  id              String       @id @default(cuid())
+  executionItemId String       @unique
+  beneficiaryId   String
+  amount          BigInt
+  reference       String       @unique
+  status          PayoutStatus @default(QUEUED)
+  transferCode    String?
+  attempts        Int          @default(0)
+  lastError       String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  item            ExecutionItem @relation(fields: [executionItemId], references: [id])
+  beneficiary     Beneficiary   @relation(fields: [beneficiaryId], references: [id])
+  @@index([status])
+}
+
+// NEW: who did what in the admin area (FR-29). Rows are only ever added, never edited.
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String
+  targetType String?
+  targetId   String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+  @@index([actorId])
+  @@index([createdAt])
+}
+
+// NEW: password reset links. Only a hash of the token is stored; links expire and work once.
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  @@index([userId])
+}
+
+// NEW: one row per notification email sent. The unique dedupeKey is what stops the same event emailing twice (FR-24).
+model NotificationLog {
+  id        String   @id @default(cuid())
+  userId    String
+  dedupeKey String   @unique
+  createdAt DateTime @default(now())
+  @@index([userId])
+}
