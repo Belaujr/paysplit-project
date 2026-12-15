@@ -4,6 +4,17 @@ A full-stack payment and split-payment web application built with **Next.js**, *
 
 **Live Demo:** [https://paysplit-project-c9zm.vercel.app/]
 
+### Demo / Mentor Access
+
+A dedicated test account is provided for evaluation purposes (contains no real funds or personal data):
+
+- **User Email:** `demo@paysplit.demo`
+- **Password:** `Demo@12345`
+- **Admin Email:** `admin@paysplit.demo`
+- **Password:** `Admin@12345`
+
+Alternatively, you can register a new account from the sign-up screen and walk through the core flow on `/dashboard` and `/transactions`.
+
 ---
 
 ## Overview
@@ -57,23 +68,27 @@ PaySplit enables authenticated users to manage wallets and beneficiaries, valida
 ### Installation
 
 1. **Clone the repository:**
+
    ```bash
    git clone [https://github.com/Belaujr/paysplit-project.git]
    cd paysplit-project
    ```
 
 2. **Install dependencies:**
+
    ```bash
    npm install
    ```
 
 3. **Set up environment variables:**
    Copy `.env.example` to `.env` and populate the required values:
+
    ```bash
    cp .env.example .env
    ```
 
    Required variables:
+
    ```env
    DATABASE_URL="postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
    AUTH_SECRET="a-random-string-of-at-least-32-characters"
@@ -110,7 +125,7 @@ PaySplit enables authenticated users to manage wallets and beneficiaries, valida
    npx prisma generate
    npx prisma migrate dev
    ```
-   *(If your database already exists without migration history, use `npx prisma db push` instead.)*
+   _(If your database already exists without migration history, use `npx prisma db push` instead.)_
 
 ---
 
@@ -130,9 +145,6 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 npm run build
 npm run start
 ```
-
-
-
 
 ### Walkthrough / Testing Notes
 
